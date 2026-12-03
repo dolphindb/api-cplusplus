@@ -2390,6 +2390,127 @@ TEST_P(StreamingUDPThreadedClientTester_realtime, test_realtime_should_serial)
         conn_scram->close();
     }
 
+    TEST_F(StreamingUDPThreadedClientTester, test_subscribe_authUser_admin_should_serial)
+    {
+        std::string case_=getCaseName();
+        std::vector<dolphindb::Message> msgs;
+        auto onehandler = [&](dolphindb::Message msg)
+        {
+        };
+        std::string st = case_;
+        connSp->run("share streamTable(1:0, `sym`val, [SYMBOL, INT]) as "+st+";tableInsert("+st+", `sym1, 1)");
+        dolphindb::ThreadedClient threadedClient = dolphindb::ThreadedClient(scfg);
+        threadedClient.subscribe(HOST, PORT, onehandler, st, case_, 0, true, nullptr, false, false, "admin", "123456");
+        dolphindb::Util::sleep(2000);
+        std::string user = connSp->run("(exec authUser from getStreamingStat(\"udpPubTables\") where actions=`"+case_+")[0]")->getString();
+        threadedClient.unsubscribe(HOST, PORT, st, case_);
+        ASSERT_EQ(user, "admin");
+    }
+
+    TEST_F(StreamingUDPThreadedClientTester, test_subscribe_authUser_scram_should_serial)
+    {
+        std::string userName=getRandString(20);
+        connSp->run(
+            "userName='"+userName+"';"
+            "try{deleteUser(userName)}catch(ex){};go;createUser(userName,`123456,,authMode='scram')"
+        );
+        std::string case_=getCaseName();
+        std::vector<dolphindb::Message> msgs;
+        auto onehandler = [&](dolphindb::Message msg)
+        {
+        };
+        std::string st = case_;
+        connSp->run("share streamTable(1:0, `sym`val, [SYMBOL, INT]) as "+st+";tableInsert("+st+", `sym1, 1)");
+        dolphindb::ThreadedClient threadedClient = dolphindb::ThreadedClient(scfg);
+        threadedClient.subscribe(HOST, PORT, onehandler, st, case_, 0, true, nullptr, false, false, userName, "123456");
+        dolphindb::Util::sleep(2000);
+        std::string user = connSp->run("(exec authUser from getStreamingStat(\"udpPubTables\") where actions=`"+case_+")[0]")->getString();
+        threadedClient.unsubscribe(HOST, PORT, st, case_);
+        ASSERT_EQ(user, userName);
+    }
+
+    TEST_F(StreamingUDPThreadedClientTester, test_subscribe_authUser_many_user_should_serial)
+    {
+        std::string userName1=getRandString(20);
+        connSp->run(
+            "userName='"+userName1+"';"
+            "try{deleteUser(userName)}catch(ex){};go;createUser(userName,`123456,,authMode='scram')"
+        );
+        std::string userName2=getRandString(20);
+        connSp->run(
+            "userName='"+userName2+"';"
+            "try{deleteUser(userName)}catch(ex){};go;createUser(userName,`123456,,authMode='scram')"
+        );
+        std::string userName3=getRandString(20);
+        connSp->run(
+            "userName='"+userName3+"';"
+            "try{deleteUser(userName)}catch(ex){};go;createUser(userName,`123456,,authMode='scram')"
+        );
+        std::string case_=getCaseName();
+        std::vector<dolphindb::Message> msgs;
+        auto onehandler = [&](dolphindb::Message msg)
+        {
+        };
+        std::string st = case_;
+        connSp->run("share streamTable(1:0, `sym`val, [SYMBOL, INT]) as "+st+";tableInsert("+st+", `sym1, 1)");
+        dolphindb::ThreadedClient threadedClient = dolphindb::ThreadedClient(scfg);
+        threadedClient.subscribe(HOST, PORT, onehandler, st, case_+"1", 0, true, nullptr, false, false, userName1, "123456");
+        threadedClient.subscribe(HOST, PORT, onehandler, st, case_+"2", 0, true, nullptr, false, false, userName2, "123456");
+        threadedClient.subscribe(HOST, PORT, onehandler, st, case_+"3", 0, true, nullptr, false, false, userName3, "123456");
+        dolphindb::Util::sleep(2000);
+        std::string user1 = connSp->run("(exec authUser from getStreamingStat(\"udpPubTables\") where actions=`"+case_+"1)[0]")->getString();
+        std::string user2 = connSp->run("(exec authUser from getStreamingStat(\"udpPubTables\") where actions=`"+case_+"2)[0]")->getString();
+        std::string user3 = connSp->run("(exec authUser from getStreamingStat(\"udpPubTables\") where actions=`"+case_+"3)[0]")->getString();
+        threadedClient.unsubscribe(HOST, PORT, st, case_+"1");
+        threadedClient.unsubscribe(HOST, PORT, st, case_+"2");
+        threadedClient.unsubscribe(HOST, PORT, st, case_+"3");
+        ASSERT_EQ(user1, userName1);
+        ASSERT_EQ(user2, userName2);
+        ASSERT_EQ(user3, userName3);
+    }
+
+    TEST_F(StreamingUDPThreadedClientTester, test_subscribe_multi)
+    {
+        GTEST_SKIP() << "手动测试";
+        std::string case_=getCaseName();
+        std::vector<dolphindb::Message> msgs;
+        auto onehandler = [&](dolphindb::Message msg)
+        {
+            std::cout << msg->getString() << std::endl;
+        };
+        std::string st = case_;
+        connSp->run("share streamTable(1:0, `sym`val, [SYMBOL, INT]) as "+st+"1;tableInsert("+st+"1, `sym1, 1)");
+        connSp->run("share streamTable(1:0, `sym`val, [SYMBOL, INT]) as "+st+"2;tableInsert("+st+"2, `sym1, 1)");
+        dolphindb::ThreadedClient threadedClient = dolphindb::ThreadedClient(scfg);
+        threadedClient.subscribe(HOST, PORT, onehandler, st+"1", case_+"1", 0, true, nullptr, false, false, "admin", "123456");
+        threadedClient.subscribe(HOST, PORT, onehandler, st+"2", case_+"2", 0, true, nullptr, false, false, "admin", "123456");
+        dolphindb::Util::sleep(2000);
+        connSp->run("activeClosePublishConnection(`"+case_+"1,`"+st+"1)");
+        dolphindb::Util::sleep(10000);
+        connSp->run("activeClosePublishConnection(`"+case_+"1,`"+st+"1)");
+        dolphindb::Util::sleep(10000);
+        threadedClient.unsubscribe(HOST, PORT, st+"1", case_+"1");
+        dolphindb::Util::sleep(2000);
+        threadedClient.subscribe(HOST, PORT, onehandler, st+"1", case_+"1", 0, true, nullptr, false, false, "admin", "123456");
+        dolphindb::Util::sleep(10000);
+    }
+
+    TEST_F(StreamingUDPThreadedClientTester, test_not_support_batch)
+    {
+        std::string case_=getCaseName();
+        std::vector<dolphindb::Message> msgs;
+        auto batchhandler = [&](std::vector<dolphindb::Message> ms)
+        {
+            for (auto i : ms)
+                std::cout << i->getString() << std::endl;
+        };
+        std::string st = case_;
+        connSp->run("share streamTable(1:0, `sym`val, [SYMBOL, INT]) as "+st+"1;tableInsert("+st+"1, `sym1, 1)");
+        connSp->run("share streamTable(1:0, `sym`val, [SYMBOL, INT]) as "+st+"2;tableInsert("+st+"2, `sym1, 1)");
+        dolphindb::ThreadedClient threadedClient = dolphindb::ThreadedClient(scfg);
+        ASSERT_ANY_THROW(threadedClient.subscribe(HOST, PORT, batchhandler, st+"1", case_+"1", 0, true, nullptr, false, 1, 1, false, "admin", "123456"));
+    }
+
 } // UDPCT namespace
 
 #endif // __linux__

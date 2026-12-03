@@ -24,8 +24,7 @@ public:
         bool isFunc = false;
     };
     
-    DBConnectionPoolImpl(const std::string& hostName, int port, int threadNum = 10, const std::string& userId = "", const std::string& password = "",
-        bool loadBalance = true, bool highAvailability = true, bool compress = false, bool reConnect=false, bool python = false);
+    explicit DBConnectionPoolImpl(const DBConnectionPoolConfig &config);
     
     ~DBConnectionPoolImpl(){
         shutDown();

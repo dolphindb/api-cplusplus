@@ -96,6 +96,47 @@ enum class ConnectionState {
     Reconnecting,
 };
 
+struct DBConnectionConfig {
+    std::string hostName;
+    int port{0};
+    std::string userId;
+    std::string password;
+    std::string initialScript;
+    bool highAvailability{false};
+    std::vector<std::string> highAvailabilitySites;
+    int keepAliveTime{-1};
+    int netTimeout{-1};
+    bool reconnect{false};
+    bool loadBalance{false};
+    int tryReconnectNums{-1}; // -1 means unlimited; positive values count node-list passes.
+    int reconnectIntervalMs{1000}; // Delay between failed connection attempts.
+    bool enableSSL{false};
+    bool compress{false};
+    bool python{false};
+    bool enableSCRAM{false};
+};
+
+struct DBConnectionPoolConfig {
+    std::string hostName;
+    int port{0};
+    int threadNum{10};
+    std::string userId;
+    std::string password;
+    bool loadBalance{false};
+    bool highAvailability{false};
+    std::vector<std::string> highAvailabilitySites;
+    bool compress{false};
+    bool reconnect{false};
+    bool python{false};
+    int tryReconnectNums{-1};
+    int reconnectIntervalMs{1000}; // Delay between failed connection attempts.
+    std::string initialScript;
+    bool enableSSL{false};
+    bool enableSCRAM{false};
+    int keepAliveTime{30};
+    int netTimeout{-1};
+};
+
 inline std::ostream &operator<<(std::ostream &out, ConnectionState state) {
     switch (state) {
     case ConnectionState::Initializing: out << "Initializing"; break;
@@ -138,7 +179,9 @@ public:
         ret->pwd_ = pwd_;
         ret->enableSSL_ = enableSSL_;
         ret->enableSCRAM_ = enableSCRAM_;
+        ret->isReverseStreaming_ = isReverseStreaming_;
         ret->nodes_ = nodes_;
+        ret->highAvailabilitySites_ = highAvailabilitySites_;
         ret->haSitesNum_ = haSitesNum_;
         ret->lastConnNodeIndex_ = -1;
         ret->state_ = ConnectionState::Initializing;
@@ -146,6 +189,9 @@ public:
         ret->closed_ = false;
         ret->keepAliveTimeMs_ = keepAliveTimeMs_;
         ret->connectTimeMs_ = connectTimeMs_;
+        ret->tryReconnectNums_ = tryReconnectNums_;
+        ret->reconnectIntervalMs_ = reconnectIntervalMs_;
+        ret->loadBalance_ = loadBalance_;
 
         // deprecated
         ret->ha_ = ha_;
@@ -175,6 +221,7 @@ public:
 	 */
 	bool connect(const std::string& hostName, int port, const std::string& userId = "", const std::string& password = "", const std::string& initialScript = "",
 		bool highAvailability = false, const std::vector<std::string>& highAvailabilitySites = std::vector<std::string>(), int keepAliveTime=-1, bool reconnect = false);
+    bool connect(const DBConnectionConfig &config);
 
     bool checkVersion(const std::vector<VersionT> &vers)
     {
@@ -278,7 +325,7 @@ private:
 		ET_NEWLEADER = 2,
 		ET_NODENOTAVAIL = 3,
 	};
-    void switchDataNode(const std::string &host = "", int port = -1);
+    void switchDataNode(const std::string &host = "", int port = -1, bool rebalance = false);
 	bool connectNode(std::string hostName, int port);
     bool connected();
 	//0 - ignored exception, eg : other data node not avail;
@@ -298,8 +345,10 @@ private:
 		}
 		Node() = default;
 		Node(std::string hostName, int port, double load = DBL_MAX): hostName_(std::move(hostName)), port_(port), load_(load){}
-		explicit Node(const std::string &ipport, double loadValue = DBL_MAX);
+		 explicit Node(const std::string &ipport, double loadValue = DBL_MAX);
 	};
+	bool findPreferredNode(Node &selected);
+	bool rebalanceConnection();
 	static bool parseIpPort(const std::string &ipport, std::string &ip, int &port);
 	long nextSeqNo();
 
@@ -307,6 +356,7 @@ private:
     std::string uid_;
     std::string pwd_;
     std::string initialScript_;
+    std::string clientId_;
     bool ha_;
     std::string host_;
     int port_;
@@ -315,12 +365,17 @@ private:
     int connectTimeMs_{-1};
     bool enableSSL_;
     bool enableSCRAM_;
+    bool isReverseStreaming_{false};
     bool asynTask_;
     bool compress_;
     std::vector<Node> nodes_;
+    std::vector<std::string> highAvailabilitySites_;
     int lastConnNodeIndex_;
     bool enablePickle_, python_;
     bool reconnect_;
+    int tryReconnectNums_{-1};
+    int reconnectIntervalMs_{1000};
+    bool loadBalance_{false};
     std::atomic<bool> closed_{true};
     static const int maxRerunCnt_ = 30;
     long   runSeqNo_;
@@ -371,6 +426,7 @@ struct RpcParam {
 
 class EXPORT_DECL DBConnectionPool{
 public:
+    explicit DBConnectionPool(const DBConnectionPoolConfig &config);
     DBConnectionPool(const std::string& hostName, int port, int threadNum = 10, const std::string& userId = "", const std::string& password = "",
 		bool loadBalance = false, bool highAvailability = false, bool compress = false, bool reConnect = false, bool python = false);
 	virtual ~DBConnectionPool() = default;

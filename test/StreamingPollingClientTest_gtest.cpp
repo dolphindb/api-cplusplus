@@ -1216,4 +1216,95 @@ namespace SPCT
         ASSERT_EQ(states[0],dolphindb::SubscribeState::Connected);
         ASSERT_EQ(states[1],dolphindb::SubscribeState::Disconnected);
     }
+
+    TEST_F(StreamingPollingClientTester, test_subscribe_authUser_admin)
+    {
+        std::string case_=getCaseName();
+        std::vector<dolphindb::Message> msgs;
+        std::string st = case_;
+        conn.run("share streamTable(1:0, `sym`val, [SYMBOL, INT]) as "+st+";tableInsert("+st+", `sym1, 1)");
+        dolphindb::PollingClient client{};
+        client.subscribe(HOST, PORT, st, case_, 0, false, nullptr, false, true,"admin", "123456");
+        dolphindb::Util::sleep(2000);
+        std::string user = conn.run("(exec authUser from getStreamingStat(\"pubTables\") where actions=`"+case_+")[0]")->getString();
+        client.unsubscribe(HOST, PORT, st, case_);
+        ASSERT_EQ(user, "admin");
+    }
+
+    TEST_F(StreamingPollingClientTester, test_subscribe_authUser_scram)
+    {
+        std::string userName=getRandString(20);
+        conn.run(
+            "userName='"+userName+"';"
+            "try{deleteUser(userName)}catch(ex){};go;createUser(userName,`123456,,authMode='scram')"
+        );
+        std::string case_=getCaseName();
+        std::vector<dolphindb::Message> msgs;
+        std::string st = case_;
+        conn.run("share streamTable(1:0, `sym`val, [SYMBOL, INT]) as "+st+";tableInsert("+st+", `sym1, 1)");
+        dolphindb::PollingClient client{};
+        client.subscribe(HOST, PORT, st, case_, 0, false, nullptr, false, true,userName, "123456");
+        dolphindb::Util::sleep(2000);
+        std::string user = conn.run("(exec authUser from getStreamingStat(\"pubTables\") where actions=`"+case_+")[0]")->getString();
+        client.unsubscribe(HOST, PORT, st, case_);
+        ASSERT_EQ(user, userName);
+    }
+
+    TEST_F(StreamingPollingClientTester, test_subscribe_authUser_many_user)
+    {
+        std::string userName1=getRandString(20);
+        conn.run(
+            "userName='"+userName1+"';"
+            "try{deleteUser(userName)}catch(ex){};go;createUser(userName,`123456,,authMode='scram')"
+        );
+        std::string userName2=getRandString(20);
+        conn.run(
+            "userName='"+userName2+"';"
+            "try{deleteUser(userName)}catch(ex){};go;createUser(userName,`123456,,authMode='scram')"
+        );
+        std::string userName3=getRandString(20);
+        conn.run(
+            "userName='"+userName3+"';"
+            "try{deleteUser(userName)}catch(ex){};go;createUser(userName,`123456,,authMode='scram')"
+        );
+        std::string case_=getCaseName();
+        std::vector<dolphindb::Message> msgs;
+        std::string st = case_;
+        conn.run("share streamTable(1:0, `sym`val, [SYMBOL, INT]) as "+st+";tableInsert("+st+", `sym1, 1)");
+        dolphindb::PollingClient client{};
+        client.subscribe(HOST, PORT, st, case_+"1", 0, false, nullptr, false, true,userName1, "123456");
+        client.subscribe(HOST, PORT, st, case_+"2", 0, false, nullptr, false, true,userName2, "123456");
+        client.subscribe(HOST, PORT, st, case_+"3", 0, false, nullptr, false, true,userName3, "123456");
+        dolphindb::Util::sleep(2000);
+        std::string user1 = conn.run("(exec authUser from getStreamingStat(\"pubTables\") where actions=`"+case_+"1)[0]")->getString();
+        std::string user2 = conn.run("(exec authUser from getStreamingStat(\"pubTables\") where actions=`"+case_+"2)[0]")->getString();
+        std::string user3 = conn.run("(exec authUser from getStreamingStat(\"pubTables\") where actions=`"+case_+"3)[0]")->getString();
+        client.unsubscribe(HOST, PORT, st, case_+"1");
+        client.unsubscribe(HOST, PORT, st, case_+"2");
+        client.unsubscribe(HOST, PORT, st, case_+"3");
+        ASSERT_EQ(user1, userName1);
+        ASSERT_EQ(user2, userName2);
+        ASSERT_EQ(user3, userName3);
+    }
+
+    TEST_F(StreamingPollingClientTester, test_subscribe_multi)
+    {
+        GTEST_SKIP() << "手动测试";
+        std::string case_=getCaseName();
+        std::vector<dolphindb::Message> msgs;
+        std::string st = case_;
+        conn.run("share streamTable(1:0, `sym`val, [SYMBOL, INT]) as "+st+"1;tableInsert("+st+"1, `sym1, 1)");
+        conn.run("share streamTable(1:0, `sym`val, [SYMBOL, INT]) as "+st+"2;tableInsert("+st+"2, `sym1, 1)");
+        dolphindb::PollingClient client;
+        auto queue1=client.subscribe(HOST, PORT, st+"1", case_+"1", 0, false, nullptr, false, true, "admin", "123456");
+        auto queue2=client.subscribe(HOST, PORT, st+"2", case_+"2", 0, false, nullptr, false, true, "admin", "123456");
+        dolphindb::Util::sleep(2000);
+        conn.run("activeClosePublishConnection(`"+case_+"1,`"+st+"1)");
+        dolphindb::Util::sleep(10000);
+        conn.run("activeClosePublishConnection(`"+case_+"1,`"+st+"1)");
+        dolphindb::Util::sleep(10000);
+        client.unsubscribe(HOST, PORT, st+"1", case_+"1");
+        auto queue3=client.subscribe(HOST, PORT, st+"1", case_+"1", 0, false, nullptr, false, true, "admin", "123456");
+        dolphindb::Util::sleep(10000);
+    }
 }

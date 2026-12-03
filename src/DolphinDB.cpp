@@ -14,6 +14,7 @@
 #include "Domain.h"
 #include "ErrorCodeInfo.h"
 #include "Exceptions.h"
+#include "Guid.h"
 #include "Logger.h"
 #include "ScalarImp.h"
 #include "SymbolBase.h"
@@ -26,13 +27,16 @@
 #include <algorithm>
 #include <cfloat>
 #include <chrono> // NOLINT(misc-include-cleaner): chrono literals
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstring>
 #include <ctime>
 #include <exception>
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <ostream>
 #include <random>
 #include <string>
@@ -58,6 +62,42 @@ int min(INDEX a, int b) {
 //#define APIMinVersionRequirement 100
 
 namespace dolphindb {
+
+namespace {
+struct ConnectionRandomState {
+    std::mutex mutex;
+    std::mt19937 engine;
+
+    ConnectionRandomState() {
+        // System-generated UUIDs avoid deterministic random_device implementations
+        // in older MinGW runtimes. Seed once and advance the engine across calls.
+        const Guid guid(true);
+        std::uint32_t seedData[4];
+        std::memcpy(seedData, guid.bytes(), sizeof(seedData));
+        std::seed_seq seed(seedData, seedData + 4);
+        engine.seed(seed);
+    }
+};
+
+ConnectionRandomState &connectionRandomState() {
+    static ConnectionRandomState state;
+    return state;
+}
+
+template <typename RandomAccessIterator>
+void shuffleConnectionNodes(RandomAccessIterator first, RandomAccessIterator last) {
+    auto &random = connectionRandomState();
+    std::lock_guard<std::mutex> lock(random.mutex);
+    std::shuffle(first, last, random.engine);
+}
+
+size_t randomConnectionIndex(size_t count) {
+    auto &random = connectionRandomState();
+    std::lock_guard<std::mutex> lock(random.mutex);
+    std::uniform_int_distribution<size_t> distribution(0, count - 1);
+    return distribution(random.engine);
+}
+} // namespace
 
 std::string Constant::EMPTY;
 std::string Constant::NULL_STR("nullptr");
@@ -109,6 +149,7 @@ const std::string DBConnection::udpIP_{"224.1.1.1"};
 DBConnection::DBConnection(bool enableSSL, bool asyncTask, int keepAliveTime, bool compress, bool python, bool isReverseStreaming, bool enableSCRAM) :
 	conn_(new DBConnectionImpl(enableSSL, asyncTask, keepAliveTime, compress, python, isReverseStreaming, enableSCRAM)), ha_(false),
 		keepAliveTimeMs_(keepAliveTime * 1000), enableSSL_(enableSSL), enableSCRAM_(enableSCRAM),
+		isReverseStreaming_(isReverseStreaming),
 		asynTask_(asyncTask), compress_(compress), nodes_({}), lastConnNodeIndex_(0),
 		python_(python), reconnect_(false), closed_(true), runSeqNo_(0){
         if (asyncTask && enableSCRAM) {
@@ -118,9 +159,11 @@ DBConnection::DBConnection(bool enableSSL, bool asyncTask, int keepAliveTime, bo
 
 DBConnection::DBConnection(DBConnection&& oth) noexcept :
 		conn_(std::move(oth.conn_)), uid_(std::move(oth.uid_)), pwd_(std::move(oth.pwd_)),
-		initialScript_(std::move(oth.initialScript_)), ha_(oth.ha_), keepAliveTimeMs_(oth.keepAliveTimeMs_), connectTimeMs_(oth.connectTimeMs_), enableSSL_(oth.enableSSL_), enableSCRAM_(oth.enableSCRAM_),
-		asynTask_(oth.asynTask_),compress_(oth.compress_),nodes_(std::move(oth.nodes_)),lastConnNodeIndex_(0),
-		reconnect_(oth.reconnect_), runSeqNo_(oth.runSeqNo_), version_(oth.version_)
+		initialScript_(std::move(oth.initialScript_)), clientId_(std::move(oth.clientId_)), ha_(oth.ha_), keepAliveTimeMs_(oth.keepAliveTimeMs_), connectTimeMs_(oth.connectTimeMs_), enableSSL_(oth.enableSSL_), enableSCRAM_(oth.enableSCRAM_), isReverseStreaming_(oth.isReverseStreaming_),
+		asynTask_(oth.asynTask_),compress_(oth.compress_),nodes_(std::move(oth.nodes_)),
+		highAvailabilitySites_(std::move(oth.highAvailabilitySites_)),lastConnNodeIndex_(0),
+		reconnect_(oth.reconnect_), tryReconnectNums_(oth.tryReconnectNums_), reconnectIntervalMs_(oth.reconnectIntervalMs_),
+		loadBalance_(oth.loadBalance_), runSeqNo_(oth.runSeqNo_), version_(oth.version_)
 {
     closed_ = oth.closed_.load();
 }
@@ -132,17 +175,23 @@ DBConnection& DBConnection::operator=(DBConnection&& oth) noexcept
     uid_ = std::move(oth.uid_);
     pwd_ = std::move(oth.pwd_);
     initialScript_ = std::move(oth.initialScript_);
+    clientId_ = std::move(oth.clientId_);
     ha_ = oth.ha_;
     nodes_ = oth.nodes_;
     oth.nodes_.clear();
+	highAvailabilitySites_ = std::move(oth.highAvailabilitySites_);
     enableSSL_ = oth.enableSSL_;
     enableSCRAM_ = oth.enableSCRAM_;
+	isReverseStreaming_ = oth.isReverseStreaming_;
     asynTask_ = oth.asynTask_;
 	compress_ = oth.compress_;
 	keepAliveTimeMs_ = oth.keepAliveTimeMs_;
 	connectTimeMs_ = oth.connectTimeMs_;
 	lastConnNodeIndex_ = oth.lastConnNodeIndex_;
 	reconnect_ = oth.reconnect_;
+	tryReconnectNums_ = oth.tryReconnectNums_;
+	reconnectIntervalMs_ = oth.reconnectIntervalMs_;
+	loadBalance_ = oth.loadBalance_;
 	closed_ = oth.closed_.load();
     runSeqNo_ = oth.runSeqNo_;
     version_ = oth.version_;
@@ -168,17 +217,15 @@ bool DBConnection::connect() {
         }
     } else {
         if (haSitesNum_ > 1) {
-            std::random_device rd;
-            std::mt19937 g(rd());
-            std::shuffle(nodes_.begin(), nodes_.begin() + haSitesNum_, g);
+            shuffleConnectionNodes(nodes_.begin(), nodes_.begin() + haSitesNum_);
         }
-        switchDataNode();
+        switchDataNode("", -1, true);
     }
     version_ = conn_->version();
     if(!nodes_.empty()){
         if (checkVersion({{1,3020,5},{2,9,0}})) {
             Uuid uuid(true);
-            std::string clientId_ = uuid.getValue()->getString();
+            clientId_ = uuid.getValue()->getString();
             conn_->setClientId(clientId_);
         }
     }
@@ -190,25 +237,73 @@ bool DBConnection::connect() {
 
 bool DBConnection::connect(const std::string & hostName, int port, const std::string & userId, const std::string & password, const std::string & startup,
                            bool ha, const vector<string>& highAvailabilitySites, int keepAliveTime, bool reconnect) {
-	if (keepAliveTime < 0 && keepAliveTime != -1)
+	DBConnectionConfig config;
+	config.hostName = hostName;
+	config.port = port;
+	config.userId = userId;
+	config.password = password;
+	config.initialScript = startup;
+	config.enableSSL = enableSSL_;
+	config.compress = compress_;
+	config.python = python_;
+	config.enableSCRAM = enableSCRAM_;
+	config.highAvailability = ha;
+	config.highAvailabilitySites = highAvailabilitySites;
+	config.keepAliveTime = keepAliveTime;
+	config.reconnect = reconnect;
+	config.loadBalance = ha; // Preserve the legacy HA connection's initial balancing.
+	return connect(config);
+}
+
+bool DBConnection::connect(const DBConnectionConfig &config) {
+	if (config.keepAliveTime < 0 && config.keepAliveTime != -1)
 		throw IllegalArgumentException(DDB_FUNCNAME, "keepAliveTime must be -1, 0, or greater than 0.");
-    if (keepAliveTime > 0)
-		keepAliveTimeMs_ = keepAliveTime * 1000;
-    host_ = hostName;
-    port_ = port;
+	if (config.netTimeout == 0 || config.netTimeout < -1)
+		throw IllegalArgumentException(DDB_FUNCNAME, "netTimeout must be -1 or greater than 0.");
+	if (config.tryReconnectNums == 0 || config.tryReconnectNums < -1)
+		throw IllegalArgumentException(DDB_FUNCNAME, "tryReconnectNums must be -1 or greater than 0.");
+	if (config.reconnectIntervalMs < 0)
+		throw IllegalArgumentException(DDB_FUNCNAME, "reconnectIntervalMs must be greater than or equal to 0.");
+	if (asynTask_ && config.enableSCRAM)
+		throw IOException("SCRAM login is not supported in async mode.");
+	conn_->close();
+	nodes_.clear();
+	haSitesNum_ = 0;
+	lastConnNodeIndex_ = 0;
+	runSeqNo_ = 0;
+	version_ = VersionT();
+	if (config.keepAliveTime > 0)
+		keepAliveTimeMs_ = config.keepAliveTime * 1000;
+	if (config.netTimeout > 0) {
+		connectTimeMs_ = config.netTimeout;
+		keepAliveTimeMs_ = std::min(keepAliveTimeMs_, connectTimeMs_);
+	}
+    host_ = config.hostName;
+    port_ = config.port;
     state_ = ConnectionState::Initializing;
-    ha_ = ha;
-	uid_ = userId;
-	pwd_ = password;
-    initialScript_ = startup;
-	reconnect_ = reconnect;
+	ha_ = config.highAvailability;
+	uid_ = config.userId;
+	pwd_ = config.password;
+	initialScript_ = config.initialScript;
+	enableSSL_ = config.enableSSL;
+	compress_ = config.compress;
+	python_ = config.python;
+	enableSCRAM_ = config.enableSCRAM;
+	clientId_.clear();
+	conn_->setClientId("");
+	reconnect_ = config.reconnect;
+	tryReconnectNums_ = config.tryReconnectNums;
+	reconnectIntervalMs_ = config.reconnectIntervalMs;
+	loadBalance_ = config.loadBalance;
+	highAvailabilitySites_ = config.highAvailabilitySites;
 	closed_ = false;
+    bool scriptRunDuringSwitch = false;
     if (ha_) {
-		for (const auto &one : highAvailabilitySites)
+		for (const auto &one : config.highAvailabilitySites)
 			nodes_.emplace_back(one);
 		{
 			bool foundfirst = false;
-			Node firstnode(hostName, port);
+			Node firstnode(config.hostName, config.port);
 			for (auto &one : nodes_)
 				if (one.isEqual(firstnode)) {
 					foundfirst = true;
@@ -217,110 +312,53 @@ bool DBConnection::connect(const std::string & hostName, int port, const std::st
 			if(!foundfirst)
 				nodes_.push_back(firstnode);
 		}
-        std::random_device rd;
-        std::mt19937 g(rd());
-        std::shuffle(nodes_.begin(), nodes_.end(), g);
+        shuffleConnectionNodes(nodes_.begin(), nodes_.end());
         haSitesNum_ = nodes_.size();
-		Node connectedNode;
-		TableSP table;
-		while (closed_ == false) {
-			while(conn_->isConnected()==false && closed_ == false) {
+		int attempts = 0;
+		bool firstAttempt = true;
+		while (conn_->isConnected() == false && closed_ == false) {
+				++attempts;
 				for (auto &one : nodes_) {
-                if (connectNode(one.hostName_, one.port_)) {
-						connectedNode = one;
+					if (closed_)
 						break;
-					}
-#if __cplusplus < 201402L
-                    using namespace std::chrono;
-                    std::this_thread::sleep_for(milliseconds(100));
-#else
-                    using namespace std::chrono_literals;
-                    std::this_thread::sleep_for(100ms); // NOLINT(misc-include-cleaner): <chrono>
-#endif
+					if (!firstAttempt && reconnectIntervalMs_ > 0)
+						std::this_thread::sleep_for(std::chrono::milliseconds(reconnectIntervalMs_));
+					firstAttempt = false;
+					if (connectNode(one.hostName_, one.port_))
+						break;
 				}
-			}
-			try {
-				table = (TableSP)conn_->run("rpc(getControllerAlias(), getClusterPerf)");
-				break;
-			}
-			catch (std::exception& e) {
-				std::cerr << "ERROR getting other data nodes, exception: " << e.what() << std::endl;
-				string host;
-				int portNumber = 0;
-				ExceptionType type = parseException(e.what(), host, portNumber);
-				if (type != ET_UNKNOWN || !connected()) {
-					switchDataNode(host, portNumber);
-				}
-			}
+				if (!conn_->isConnected() && tryReconnectNums_ > 0 && attempts >= tryReconnectNums_)
+					return false;
 		}
-        if(table->getForm() != DF_TABLE){
-            throw IOException("Run getClusterPerf() failed.");
-        }
-		auto colHost = (VectorSP)table->getColumn("host");
-		auto colPort = (VectorSP)table->getColumn("port");
-		auto colMode = (VectorSP)table->getColumn("mode");
-		auto colmaxConnections = (VectorSP)table->getColumn("maxConnections");
-		auto colconnectionNum = (VectorSP)table->getColumn("connectionNum");
-		auto colworkerNum = (VectorSP)table->getColumn("workerNum");
-		auto colexecutorNum = (VectorSP)table->getColumn("executorNum");
-		double load;
-		for (int i = 0; i < colMode->rows(); i++) {
-			if (colMode->getInt(i) == 0) {
-				string nodeHost = colHost->getString(i);
-				int nodePort = colPort->getInt(i);
-				Node *pexistNode = nullptr;
-				if (!highAvailabilitySites.empty()) {
-					for (auto &node : nodes_) {
-						if (node.hostName_ == nodeHost &&
-							node.port_ == nodePort) {
-							pexistNode = &node;
-							break;
-						}
-					}
-					//node is out of highAvailabilitySites
-					if (pexistNode == nullptr) {
-						DLogger::Info("Site", nodeHost, ":", nodePort,"is not in cluster.");
-						continue;
-					}
-				}
-				if (colconnectionNum->getInt(i) < colmaxConnections->getInt(i)) {
-					load = (colconnectionNum->getInt(i) + colworkerNum->getInt(i) + colexecutorNum->getInt(i)) / 3.0;
-					//DLogger::Info("Site", nodeHost, ":", nodePort,"load",load);
-				}
-				else {
-					load = DBL_MAX;
-				}
-				if (pexistNode != nullptr) {
-					pexistNode->load_ = load;
-				}
-				else {
-					nodes_.emplace_back(colHost->get(i)->getString(), colPort->get(i)->getInt(), load);
-				}
-			}
-		}
-		Node *pMinNode=nullptr;
-		for (auto &one : nodes_) {
-			if (pMinNode == nullptr ||
-				(one.load_ >= 0 && pMinNode->load_ > one.load_)) {
-				pMinNode = &one;
-			}
-		}
-		//DLogger::Info("Connect to min load", pMinNode->load, "site", pMinNode->hostName, ":", pMinNode->port);
-
-		if (!pMinNode->isEqual(connectedNode)) {
+		if (closed_)
+			return false;
+		Node preferred;
+		if ((loadBalance_ || highAvailabilitySites_.empty()) && findPreferredNode(preferred) && loadBalance_ &&
+			(preferred.hostName_ != conn_->getHost() || preferred.port_ != conn_->getPort())) {
+			const string oldHost = conn_->getHost();
+			const int oldPort = conn_->getPort();
 			conn_->close();
 			state_ = ConnectionState::Terminated;
-			callback_(state_, conn_->getHost(), conn_->getPort());
-			switchDataNode(pMinNode->hostName_, pMinNode->port_);
-			return true;
+			callback_(state_, oldHost, oldPort);
+			switchDataNode(preferred.hostName_, preferred.port_);
+			scriptRunDuringSwitch = true;
+		}
+		if (!conn_->isConnected()) {
+			switchDataNode();
+			scriptRunDuringSwitch = true;
 		}
 	} else {
 		if (reconnect_) {
-			nodes_.emplace_back(hostName, port);
+			nodes_.emplace_back(config.hostName, config.port);
 			haSitesNum_ = nodes_.size();
-			switchDataNode();
+			try {
+				switchDataNode();
+				scriptRunDuringSwitch = true;
+			} catch (const RuntimeException &) {
+				return false;
+			}
 		} else {
-            if (!connectNode(hostName, port))
+			if (!connectNode(config.hostName, config.port))
 				return false;
 		}
     }
@@ -329,11 +367,11 @@ bool DBConnection::connect(const std::string & hostName, int port, const std::st
     if(!nodes_.empty()){
         if (checkVersion({{1,3020,5},{2,9,0}})) {
             Uuid uuid(true);
-            std::string clientId_ = uuid.getValue()->getString();
+            clientId_ = uuid.getValue()->getString();
             conn_->setClientId(clientId_);
         }
     }
-	if (!initialScript_.empty()) {
+	if (!initialScript_.empty() && !scriptRunDuringSwitch) {
 		run(initialScript_);
 	}
 	return true;
@@ -363,9 +401,106 @@ bool DBConnection::connected() {
     return true;
 }
 
+bool DBConnection::findPreferredNode(Node &selected) {
+    try {
+        TableSP table = conn_->run("rpc(getControllerAlias(), getClusterPerf)");
+        if (table.isNull() || table->getForm() != DF_TABLE)
+            return false;
+
+        auto hosts = (VectorSP)table->getColumn("host");
+        auto ports = (VectorSP)table->getColumn("port");
+        auto modes = (VectorSP)table->getColumn("mode");
+        auto states = (VectorSP)table->getColumn("state");
+        auto memoryUsed = (VectorSP)table->getColumn("memoryUsed");
+        auto maxMemSize = (VectorSP)table->getColumn("maxMemSize");
+        auto connectionNum = (VectorSP)table->getColumn("connectionNum");
+        auto maxConnections = (VectorSP)table->getColumn("maxConnections");
+        auto avgLoad = (VectorSP)table->getColumn("avgLoad");
+
+        std::vector<Node> active;
+        std::vector<Node> lowLoad;
+        for (INDEX i = 0; i < table->rows(); ++i) {
+            if (modes->getInt(i) != 0 || states->getInt(i) != 1)
+                continue;
+            Node node(hosts->getString(i), ports->getInt(i));
+            auto existing = std::find_if(nodes_.begin(), nodes_.end(), [&](const Node &one) {
+                return one.hostName_ == node.hostName_ && one.port_ == node.port_;
+            });
+            if (!highAvailabilitySites_.empty() && existing == nodes_.end())
+                continue;
+            if (existing == nodes_.end())
+                nodes_.push_back(node);
+            active.push_back(node);
+
+            const double maxMemoryGB = maxMemSize->getDouble(i);
+            const int maxConn = maxConnections->getInt(i);
+            if (maxMemoryGB <= 0 || maxConn <= 0)
+                continue;
+            const double memRatio = (memoryUsed->getLong(i) / 1073741824.0) / maxMemoryGB;
+            const double connRatio = static_cast<double>(connectionNum->getInt(i)) / maxConn;
+            const double load = avgLoad->getDouble(i);
+            if (std::isfinite(memRatio) && std::isfinite(connRatio) && std::isfinite(load) &&
+                memRatio < 0.8 && connRatio < 0.9 && load < 0.8)
+                lowLoad.push_back(node);
+        }
+        const auto &candidates = lowLoad.empty() ? active : lowLoad;
+        if (candidates.empty())
+            return false;
+        selected = candidates[randomConnectionIndex(candidates.size())];
+        return true;
+    } catch (const std::exception &e) {
+        DLogger::Warn("Failed to query cluster load: ", e.what());
+        return false;
+    }
+}
+
+bool DBConnection::rebalanceConnection() {
+    Node preferred;
+    if (!findPreferredNode(preferred) ||
+        (preferred.hostName_ == conn_->getHost() && preferred.port_ == conn_->getPort()))
+        return false;
+
+    try {
+        std::unique_ptr<DBConnectionImpl> candidate(new DBConnectionImpl(
+            enableSSL_, asynTask_, 30, compress_, python_, isReverseStreaming_, enableSCRAM_));
+        if (!candidate->connect(preferred.hostName_, preferred.port_, uid_, pwd_, enableSSL_,
+                                asynTask_, keepAliveTimeMs_, connectTimeMs_, compress_, python_))
+            return false;
+        try {
+            std::vector<ConstantSP> args;
+            if (!candidate->run("isNodeInitialized", args)->getBool())
+                return false;
+        } catch (const std::exception &) {
+            // Older servers do not expose the initialization check.
+        }
+        VersionT candidateVersion = candidate->version();
+        std::string candidateClientId = clientId_;
+        if (candidateVersion.check({{1, 3020, 5}, {2, 9, 0}})) {
+            if (candidateClientId.empty()) {
+                Uuid uuid(true);
+                candidateClientId = uuid.getValue()->getString();
+            }
+            candidate->setClientId(candidateClientId);
+        }
+        if (!initialScript_.empty())
+            candidate->run(initialScript_);
+
+        conn_.swap(candidate);
+        version_ = candidateVersion;
+        clientId_ = candidateClientId;
+        state_ = ConnectionState::Connected;
+        callback_(state_, preferred.hostName_, preferred.port_);
+        return true;
+    } catch (const std::exception &e) {
+        DLogger::Warn("Unable to rebalance recovered connection: ", e.what());
+        return false;
+    }
+}
+
 bool DBConnection::connectNode(string hostName, int port) {
     while (closed_ == false) {
         try {
+            conn_->setEnableSCRAM(enableSCRAM_);
             bool online = conn_->connect(hostName, port, uid_, pwd_, enableSSL_, asynTask_, keepAliveTimeMs_, connectTimeMs_, compress_, python_);
             if (!online) {
                 return false;
@@ -425,11 +560,20 @@ DBConnection::ExceptionType DBConnection::parseException(const string &msg, stri
     return ET_UNKNOWN;
 }
 
-void DBConnection::switchDataNode(const string &host, int port) {
+void DBConnection::switchDataNode(const string &host, int port, bool rebalance) {
     bool isConnected = false;
+    int attempts = 0;
+    bool firstAttempt = true;
+    auto tryNode = [&](const string &nodeHost, int nodePort) {
+        if (!firstAttempt && reconnectIntervalMs_ > 0)
+            std::this_thread::sleep_for(std::chrono::milliseconds(reconnectIntervalMs_));
+        firstAttempt = false;
+        return connectNode(nodeHost, nodePort);
+    };
     while (isConnected == false && closed_ == false){
+		++attempts;
         if (!host.empty()) {
-            if (connectNode(host, port)) {
+            if (tryNode(host, port)) {
                 isConnected = true;
                 break;
             }
@@ -439,22 +583,18 @@ void DBConnection::switchDataNode(const string &host, int port) {
         }
         for (int i = static_cast<int>(nodes_.size() - 1); i >= 0; i--) {
             lastConnNodeIndex_ = (lastConnNodeIndex_ + 1) % nodes_.size();
-            if (connectNode(nodes_[lastConnNodeIndex_].hostName_, nodes_[lastConnNodeIndex_].port_)) {
+            if (tryNode(nodes_[lastConnNodeIndex_].hostName_, nodes_[lastConnNodeIndex_].port_)) {
                 isConnected = true;
                 break;
             }
         }
         if(isConnected) break;
-#if __cplusplus < 201402L
-        using namespace std::chrono;
-        std::this_thread::sleep_for(seconds(1));
-#else
-        using namespace std::chrono_literals;
-        std::this_thread::sleep_for(1s); // NOLINT(misc-include-cleaner): <chrono>
-#endif
+		if (tryReconnectNums_ > 0 && attempts >= tryReconnectNums_)
+			throw RuntimeException("Connect to nodes failed after " + std::to_string(attempts) + " reconnect attempts.");
     }
-    if (isConnected && initialScript_.empty() == false)
-        run(initialScript_);
+    const bool balanced = isConnected && rebalance && ha_ && loadBalance_ && rebalanceConnection();
+    if (isConnected && !balanced && initialScript_.empty() == false)
+        conn_->run(initialScript_);
 }
 
 void DBConnection::login(const std::string & userId, const std::string & password, bool enableEncryption) {
@@ -528,7 +668,7 @@ ConstantSP DBConnection::run(const std::string & script, int priority, int paral
                     state_ = ConnectionState::Reconnecting;
                 }
             }
-            switchDataNode(host, port);
+            switchDataNode(host, port, true);
         }
     }
     return nullptr;
@@ -563,7 +703,7 @@ ConstantSP DBConnection::run(const std::string & funcName, vector<dolphindb::Con
                 state_ = ConnectionState::Reconnecting;
                 callback_(state_, conn_->getHost(), conn_->getPort());
             }
-            switchDataNode(host, port);
+            switchDataNode(host, port, true);
         }
     }
     return nullptr;
@@ -588,7 +728,7 @@ ConstantSP DBConnection::upload(const std::string & name, const ConstantSP& obj)
                 }
                 throw;
             }
-			switchDataNode(host, port);
+			switchDataNode(host, port, true);
 		}
 	}
 	return Constant::void_;
@@ -612,7 +752,7 @@ ConstantSP DBConnection::upload(vector<string>& names, vector<ConstantSP>& objs)
                     }
 					throw;
                 }
-				switchDataNode(host, port);
+				switchDataNode(host, port, true);
 			}
 		}
     } else {
@@ -702,9 +842,34 @@ void BlockReader::skipAll(){
     while(read().isNull()==false);
 }
 
+namespace {
+DBConnectionPoolConfig legacyPoolConfig(const std::string &hostName, int port, int threadNum,
+                                         const std::string &userId, const std::string &password,
+                                         bool loadBalance, bool highAvailability, bool compress,
+                                         bool reConnect, bool python) {
+    DBConnectionPoolConfig config;
+    config.hostName = hostName;
+    config.port = port;
+    config.threadNum = threadNum;
+    config.userId = userId;
+    config.password = password;
+    config.loadBalance = loadBalance;
+    config.highAvailability = highAvailability;
+    config.compress = compress;
+    config.reconnect = reConnect;
+    config.python = python;
+    return config;
+}
+} // namespace
+
+DBConnectionPool::DBConnectionPool(const DBConnectionPoolConfig &config)
+    : pool_(new DBConnectionPoolImpl(config))
+{}
+
 DBConnectionPool::DBConnectionPool(const std::string & hostName, int port, int threadNum, const std::string & userId, const std::string & password,
                 bool loadBalance, bool highAvailability, bool compress, bool reConnect, bool python)
-    : pool_(new DBConnectionPoolImpl(hostName, port, threadNum, userId, password, loadBalance, highAvailability, compress,reConnect,python))
+    : DBConnectionPool(legacyPoolConfig(hostName, port, threadNum, userId, password,
+                                        loadBalance, highAvailability, compress, reConnect, python))
 {}
 
 int DBConnectionPool::run(std::string script,

@@ -6,6 +6,7 @@
 #include "TaskStatusMgmt.h"
 
 #include <iostream>
+#include <exception>
 
 namespace dolphindb {
     void AsynWorker::run() {
@@ -34,7 +35,7 @@ namespace dolphindb {
                 }
                 break;
             }
-            catch(IOException & ex){
+            catch(const std::exception & ex){
                 errorFlag = true;
                 std::cerr<<"Async task worker come across exception : "<<ex.what()<<std::endl;
                 taskStatus_.setResult(task.identity, TaskResult(TaskStatus::ERRORED, new Void(), ex.what()));

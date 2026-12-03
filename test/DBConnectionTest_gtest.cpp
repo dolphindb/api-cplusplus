@@ -1,4 +1,7 @@
+#include <chrono>
 #include <gtest/gtest.h>
+#include <thread>
+#include "DolphinDB.h"
 #include "config.h"
 
 class DBConnectionTest : public testing::Test
@@ -899,6 +902,22 @@ TEST_F(DBConnectionTest, test_connection_SCRAM){
         _c.close();
         std::cout << "test_connection_SCRAM2 passed" << std::endl;
     }
+    {
+        // enableSCRAM through DBConnectionConfig
+        dolphindb::DBConnectionConfig config;
+        config.hostName = HOST;
+        config.port = PORT;
+        config.userId = case_;
+        config.password = "123456";
+        config.enableSCRAM = true;
+
+        dolphindb::DBConnection _c;
+        ASSERT_TRUE(_c.connect(config));
+        dolphindb::ConstantSP res = _c.run("getCurrentSessionAndUser()[1]");
+        ASSERT_EQ(res->getString(), case_);
+        _c.close();
+        std::cout << "test_connection_SCRAM_config passed" << std::endl;
+    }
     { // login with no scram auth user admin
         dolphindb::DBConnection _c = dolphindb::DBConnection(false, false, 7200, false, false, false, true);
         _c.connect(HOST, PORT, USER, PASSWD); // stdout: [debug] [140591328847872] : user 'admin' doesn't support scram authMode.
@@ -930,4 +949,79 @@ TEST_F(DBConnectionTest, test_connectionPool_SCRAM){
     ASSERT_EQ(_p->getData(0)->getString(), userName);
     _p->shutDown();
     std::cout << "test_connectionPool_SCRAM passed" << std::endl;
+}
+
+TEST_F(DBConnectionTest, test_DBConnectionConfig_initialScript){
+    dolphindb::DBConnection conn;
+    dolphindb::DBConnectionConfig conf;
+    conf.hostName = HOST;
+    conf.port = PORT;
+    conf.userId = USER;
+    conf.password = PASSWD;
+    conf.initialScript = "x=true";
+    conn.connect(conf);
+    ASSERT_TRUE(conn.run("x")->getBool());
+}
+
+TEST_F(DBConnectionTest, test_DBConnectionPoolConfig_initialScript){
+    dolphindb::DBConnectionPoolConfig conf;
+    conf.hostName = HOST;
+    conf.port = PORT;
+    conf.userId = USER;
+    conf.password = PASSWD;
+    conf.threadNum = 1;
+    conf.initialScript = "x=true";
+    dolphindb::DBConnectionPool pool{conf};
+    int task1 = pool.run("1 + 1");
+
+    while (!pool.isFinished(task1)) {
+        dolphindb::Util::sleep(10);
+    }
+    ASSERT_TRUE(pool.getData(task1)->getBool());
+}
+
+
+TEST_F(DBConnectionTest, test_DBConnectionConfig_highAvailability_should_serial){
+    GTEST_SKIP() << "手动测试";
+    dolphindb::DBConnection conn;
+    dolphindb::DBConnectionConfig conf;
+    conf.hostName = HOST_CLUSTER;
+    conf.port = PORT_DNODE1;
+    conf.userId = USER_CLUSTER;
+    conf.password = PASSWD_CLUSTER;
+    conf.highAvailability = true;
+    // conf.highAvailabilitySites = std::vector<std::string>{"192.168.0.54:9902", "192.168.0.54:9903"};
+    conn.connect(conf);
+    while (true)
+        std::cout << conn.run("sleep(5000);getNodePort()")->getString() << std::endl;
+}
+
+TEST_F(DBConnectionTest, test_DBConnectionConfig_highAvailabilitySites_should_serial){
+    GTEST_SKIP() << "手动测试";
+    dolphindb::DBConnection conn;
+    dolphindb::DBConnectionConfig conf;
+    conf.hostName = HOST_CLUSTER;
+    conf.port = PORT_DNODE1;
+    conf.userId = USER_CLUSTER;
+    conf.password = PASSWD_CLUSTER;
+    conf.highAvailability = true;
+    conf.highAvailabilitySites = std::vector<std::string>{"192.168.0.54:9902", "192.168.0.54:9903"};
+    conn.connect(conf);
+    while (true)
+        std::cout << conn.run("sleep(5000);getNodePort()")->getString() << std::endl;
+}
+
+TEST_F(DBConnectionTest, test_DBConnectionConfig_reconnect_should_serial){
+    GTEST_SKIP() << "手动测试";
+    dolphindb::DBConnection conn;
+    dolphindb::DBConnectionConfig conf;
+    conf.hostName = HOST_CLUSTER;
+    conf.port = PORT_DNODE1;
+    conf.userId = USER_CLUSTER;
+    conf.password = PASSWD_CLUSTER;
+    conf.reconnect = true;
+    conn.connect(conf);
+    // 手动停止节点
+    std::this_thread::sleep_for(std::chrono::seconds(20));
+    std::cout << conn.run("sleep(5000);getNodePort()")->getString() << std::endl;
 }

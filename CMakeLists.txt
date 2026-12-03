@@ -12,6 +12,14 @@ option(LINK_SHARED_LIBS "Link shared libraries" ON)
 option(WITH_UNITTEST "Compile testcases." OFF)
 
 add_library(${CMAKE_PROJECT_NAME})
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND BUILD_SHARED_LIBS)
+    target_link_options(${CMAKE_PROJECT_NAME} PRIVATE
+        "LINKER:-Bsymbolic-functions"
+        "LINKER:--exclude-libs,ALL"
+    )
+endif()
+
 target_compile_features(${CMAKE_PROJECT_NAME} PRIVATE cxx_std_11)
 target_compile_features(${CMAKE_PROJECT_NAME} PRIVATE c_std_99)
 

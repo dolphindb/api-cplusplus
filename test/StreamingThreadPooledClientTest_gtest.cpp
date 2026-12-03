@@ -1118,6 +1118,85 @@ namespace STPCT
         }
     }
 
+    TEST_F(StreamingThreadPooledClientTester, test_subscribe_authUser_admin)
+    {
+        std::string case_=getCaseName();
+        std::vector<dolphindb::Message> msgs;
+        auto onehandler = [&](dolphindb::Message msg)
+        {
+        };
+        std::string st = case_;
+        conn.run("share streamTable(1:0, `sym`val, [SYMBOL, INT]) as "+st+";tableInsert("+st+", `sym1, 1)");
+        dolphindb::ThreadPooledClient threadPoolClient{};
+        auto thread = threadPoolClient.subscribe(HOST, PORT, onehandler, st, case_, 0, false, nullptr, false, true, "admin", "123456");
+        dolphindb::Util::sleep(2000);
+        std::string user = conn.run("(exec authUser from getStreamingStat(\"pubTables\") where actions=`"+case_+")[0]")->getString();
+        threadPoolClient.unsubscribe(HOST, PORT, st, "authUser_admin");
+        ASSERT_EQ(user, "admin");
+    }
+
+    TEST_F(StreamingThreadPooledClientTester, test_subscribe_authUser_scram)
+    {
+        std::string userName=getRandString(20);
+        conn.run(
+            "userName='"+userName+"';"
+            "try{deleteUser(userName)}catch(ex){};go;createUser(userName,`123456,,authMode='scram')"
+        );
+        std::string case_=getCaseName();
+        std::vector<dolphindb::Message> msgs;
+        auto onehandler = [&](dolphindb::Message msg)
+        {
+        };
+        std::string st = case_;
+        conn.run("share streamTable(1:0, `sym`val, [SYMBOL, INT]) as "+st+";tableInsert("+st+", `sym1, 1)");
+        dolphindb::ThreadPooledClient threadPoolClient{};
+        auto thread = threadPoolClient.subscribe(HOST, PORT, onehandler, st, case_, 0, false, nullptr, false, true, userName, "123456");
+        dolphindb::Util::sleep(2000);
+        std::string user = conn.run("(exec authUser from getStreamingStat(\"pubTables\") where actions=`"+case_+")[0]")->getString();
+        threadPoolClient.unsubscribe(HOST, PORT, st, "authUser_admin");
+        ASSERT_EQ(user, userName);
+    }
+
+    TEST_F(StreamingThreadPooledClientTester, test_subscribe_authUser_many_user)
+    {
+        std::string userName1=getRandString(20);
+        conn.run(
+            "userName='"+userName1+"';"
+            "try{deleteUser(userName)}catch(ex){};go;createUser(userName,`123456,,authMode='scram')"
+        );
+        std::string userName2=getRandString(20);
+        conn.run(
+            "userName='"+userName2+"';"
+            "try{deleteUser(userName)}catch(ex){};go;createUser(userName,`123456,,authMode='scram')"
+        );
+        std::string userName3=getRandString(20);
+        conn.run(
+            "userName='"+userName3+"';"
+            "try{deleteUser(userName)}catch(ex){};go;createUser(userName,`123456,,authMode='scram')"
+        );
+        std::string case_=getCaseName();
+        std::vector<dolphindb::Message> msgs;
+        auto onehandler = [&](dolphindb::Message msg)
+        {
+        };
+        std::string st = case_;
+        conn.run("share streamTable(1:0, `sym`val, [SYMBOL, INT]) as "+st+";tableInsert("+st+", `sym1, 1)");
+        dolphindb::ThreadPooledClient threadPoolClient{};
+        threadPoolClient.subscribe(HOST, PORT, onehandler, st, case_+"1", 0, false, nullptr, false, true, userName1, "123456");
+        threadPoolClient.subscribe(HOST, PORT, onehandler, st, case_+"2", 0, false, nullptr, false, true, userName2, "123456");
+        threadPoolClient.subscribe(HOST, PORT, onehandler, st, case_+"3", 0, false, nullptr, false, true, userName3, "123456");
+        dolphindb::Util::sleep(2000);
+        std::string user1 = conn.run("(exec authUser from getStreamingStat(\"pubTables\") where actions=`"+case_+"1)[0]")->getString();
+        std::string user2 = conn.run("(exec authUser from getStreamingStat(\"pubTables\") where actions=`"+case_+"2)[0]")->getString();
+        std::string user3 = conn.run("(exec authUser from getStreamingStat(\"pubTables\") where actions=`"+case_+"3)[0]")->getString();
+        threadPoolClient.unsubscribe(HOST, PORT, st, case_+"1");
+        threadPoolClient.unsubscribe(HOST, PORT, st, case_+"2");
+        threadPoolClient.unsubscribe(HOST, PORT, st, case_+"3");
+        ASSERT_EQ(user1, userName1);
+        ASSERT_EQ(user2, userName2);
+        ASSERT_EQ(user3, userName3);
+    }
+
     class StreamingThreadPooledClientTester_realtime : public testing::Test, public ::testing::WithParamInterface<std::tuple<int, std::pair<dolphindb::DATA_TYPE, std::string>>>
     {
     public:
@@ -1427,25 +1506,23 @@ namespace STPCT
         int msg_total = 1;
         dolphindb::Signal notify;
         dolphindb::Mutex mutex;
-        auto batchhandler = [&](std::vector<dolphindb::Message> msgs)
+        auto onehandler = [&](dolphindb::Message msg)
         {
             dolphindb::LockGuard<dolphindb::Mutex> lock(&mutex);
-            msg_total+=msgs.size();
-            for (dolphindb::VectorSP msg : msgs){
-                std::cout << msg->getString() << std::endl;
-                if (msg->get(0)->getInt()<10)
-                    EXPECT_EQ(msg->get(1)->getString(), "DataNode1");
-                else if (msg->get(0)->getInt()<20)
-                    EXPECT_EQ(msg->get(1)->getString(), "DataNode2");
-                else if (msg->get(0)->getInt()<30)
-                    EXPECT_EQ(msg->get(1)->getString(), "DataNode3");
-                else
-                    EXPECT_EQ(msg->get(1)->getString(), "DataNode1");
-            }
+            ++msg_total;
+            std::cout << msg->getString() << std::endl;
+            if (msg->get(0)->getInt()<10)
+                EXPECT_EQ(msg->get(1)->getString(), "DataNode1");
+            else if (msg->get(0)->getInt()<20)
+                EXPECT_EQ(msg->get(1)->getString(), "DataNode2");
+            else if (msg->get(0)->getInt()<30)
+                EXPECT_EQ(msg->get(1)->getString(), "DataNode3");
+            else
+                EXPECT_EQ(msg->get(1)->getString(), "DataNode1");
         };
-        dolphindb::ThreadedClient client;
+        dolphindb::ThreadPooledClient client;
         std::vector<std::string> backupSites{HOST_CLUSTER+":"+std::to_string(PORT_DNODE2), HOST_CLUSTER+":"+std::to_string(PORT_DNODE3), HOST_CLUSTER+":"+std::to_string(PORT_DNODE1)};
-        client.subscribe(HOST_CLUSTER, PORT_DNODE1, batchhandler, case_, "test", -1, true, nullptr, false, 1, 1, false, USER_CLUSTER, PASSWD_CLUSTER, nullptr, backupSites, 100, true);
+        client.subscribe(HOST_CLUSTER, PORT_DNODE1, onehandler, case_, "test", -1, true, nullptr, false, false, USER_CLUSTER, PASSWD_CLUSTER, nullptr, backupSites, 100, true);
         for (int i=0;i<30;++i){
             if (i<10)
                 conn1.run("insert into "+case_+" values("+std::to_string(i)+",'DataNode1')");
@@ -1473,6 +1550,31 @@ namespace STPCT
         std::this_thread::sleep_for(std::chrono::seconds(5));
         conn.run("startDataNode('"+ HOST_CLUSTER +":"+std::to_string(PORT_DNODE3)+"')");
         std::this_thread::sleep_for(std::chrono::seconds(5));
+    }
+
+    TEST_F(StreamingThreadPooledClientTester, test_subscribe_multi)
+    {
+        GTEST_SKIP() << "手动测试";
+        std::string case_=getCaseName();
+        std::vector<dolphindb::Message> msgs;
+        auto onehandler = [&](dolphindb::Message msg)
+        {
+            std::cout << msg->getString() << std::endl;
+        };
+        std::string st = case_;
+        conn.run("share streamTable(1:0, `sym`val, [SYMBOL, INT]) as "+st+"1;tableInsert("+st+"1, `sym1, 1)");
+        conn.run("share streamTable(1:0, `sym`val, [SYMBOL, INT]) as "+st+"2;tableInsert("+st+"2, `sym1, 1)");
+        dolphindb::ThreadPooledClient client;
+        client.subscribe(HOST, PORT, onehandler, st+"1", case_+"1", 0, true, nullptr, false, false, "admin", "123456", nullptr, {}, 100, true);
+        client.subscribe(HOST, PORT, onehandler, st+"2", case_+"2", 0, true, nullptr, false, false, "admin", "123456", nullptr, {}, 100, true);
+        dolphindb::Util::sleep(2000);
+        conn.run("activeClosePublishConnection(`"+case_+"1,`"+st+"1)");
+        dolphindb::Util::sleep(10000);
+        conn.run("activeClosePublishConnection(`"+case_+"1,`"+st+"1)");
+        dolphindb::Util::sleep(10000);
+        client.unsubscribe(HOST, PORT, st+"1", case_+"1");
+        client.subscribe(HOST, PORT, onehandler, st+"1", case_+"1", 0, true, nullptr, false, false, "admin", "123456", nullptr, {}, 100, true);
+        dolphindb::Util::sleep(10000);
     }
 
 }

@@ -286,6 +286,22 @@ class StreamingClientImpl {
         std::string leaderIp;
         int         leaderPort;
     };
+    // State of one reconnecting topic. A fresh entry is written for each genuine
+    // disconnection and erased once the resubscription is confirmed, so per-disconnect
+    // state (e.g. stale-registration cleanup) resets naturally on the next disconnect.
+    struct ReconnectState {
+        ReconnectState() = default;
+        ReconnectState(long long time, long long attemptCount) : lastTime(time), attempts(attemptCount) {}
+        long long lastTime = 0;          // epoch ms of the last resubscribe attempt
+        long long attempts = 0;          // failed attempt counter, for logging
+        bool cleanupDone = false;        // stale registration close RPC already sent for this disconnect
+        long long publishNotBefore = 0;  // epoch ms; do not attempt publishTable before this time
+        // Server-observed subscriber endpoint of the connection whose breakage queued this
+        // entry, snapshot at disconnect time. Ownership of a stale registration must be
+        // verified against this snapshot, never against the live pubSubscriber_, which a
+        // successful resubscribe refreshes to the NEW connection's endpoint.
+        std::string deadSubscriber;
+    };
     struct SubscribeParam {
         SubscribeParam()
             : ID_("INVALID"),
@@ -350,6 +366,10 @@ class StreamingClientImpl {
 		string userName_, password_;
 		StreamDeserializerSP streamDeserializer_;
 		SocketSP socket_;
+        // Server-observed subscriber endpoint ("IP:port") of the current generation's
+        // registration in pubTables, captured right after a successful publishTable.
+        // Empty means unknown; stale-registration cleanup must not be issued then.
+        std::string pubSubscriber_;
         vector<ThreadSP> handleThread_;
         vector<std::pair<string, int>> availableSites_;
         int currentSiteIndex_;
@@ -490,9 +510,10 @@ public:
                                      bool allowExists = false, int batchSize  = 1,
 									const string &userName="", const string &password="",
 									const StreamDeserializerSP &sdsp = nullptr, const std::vector<std::string>& backupSites = std::vector<std::string>(), bool isEvent = false, int resubscribeInterval = 100, bool subOnce = false, bool convertMsgRowData = false, int resubscribeTimeout = 3600000);
-    string subscribeInternal(DBConnection &conn, SubscribeParam &info);
+    string subscribeInternal(DBConnection &conn, SubscribeParam &info, ReconnectState *reconnState = nullptr);
     void insertMeta(SubscribeParam &info, const string &topic);
     bool delMeta(const string &topic, bool exitFlag);
+    void refreshConnectionMeta(const string &topic, const SubscribeParam &info);
     bool unsubscribeInternal(const SubscribeInfo &subInfo);
 	void addHandleThread(const MessageQueueSP& queue, const ThreadSP &thread) {
 		topicSubInfos_.op([&](unordered_map<string, SubscribeParam>& mp) {
@@ -545,6 +566,27 @@ private:
 	}
     void parseMessage(const DataInputStreamSP& in);
     void sendPublishRequest(DBConnection &conn, SubscribeParam &info);
+
+    // Whether a publishTable failure is the server's duplicate-registration rejection
+    // for this table, i.e. a registration with the same tableName+actionName still exists.
+    static bool isDuplicatePublishError(const std::string &msg, const std::string &tableName) {
+        return msg.find("publish table [" + tableName + "]") != std::string::npos &&
+               msg.find("already be subscribed") != std::string::npos;
+    }
+
+    enum class RegCheck { NotFound, Found, Unknown };
+
+    // Look up the registration of (tableName, actionName) in the server's pubTables stat.
+    // Unknown means the stat could not be obtained or parsed; callers must treat it as
+    // "cannot prove ownership" rather than "no registration".
+    RegCheck checkPubRegistration(DBConnection &conn, const std::string &tableName,
+                                  const std::string &actionName, std::string &subscriber);
+
+    // Best-effort close of the stale registration left by our own dead connection after a
+    // half-open disconnect; sent at most once per genuine disconnection and only when the
+    // registration still points at the dead connection's endpoint snapshot taken when the
+    // disconnection was detected.
+    void tryCloseStalePublication(DBConnection &conn, SubscribeParam &info, ReconnectState &state);
     void reconnect();
     int getKeepAliveTime() const;
 	static bool initSocket(const SocketSP &socket) {
@@ -659,7 +701,7 @@ private:
     Hashmap<string, SubscribeParam> topicSubInfos_;
     Hashmap<string, int> actionCntOnTable_;
     Hashmap<string, set<string>> liveSubsOnSite_;  // living site -> topic
-    Hashmap<string, pair<long long, long long>> topicReconn_;
+    Hashmap<string, ReconnectState> topicReconn_;
 	BlockingQueue<ActivePublisherSP> publishers_;
     Mutex mtx_;
     std::set<SubscribeParam> initResub_;
@@ -1021,7 +1063,7 @@ void StreamingClientImpl::checkServerVersion(std::string host, int port, const s
 
 void StreamingClientImpl::reconnect() {
     while (!isExit()) {
-        topicReconn_.op([&](unordered_map<string, pair<long long, long long>> &mp) {
+        topicReconn_.op([&](unordered_map<string, ReconnectState> &mp) {
             std::default_random_engine engine;
             std::uniform_int_distribution<int> distribution(0, std::numeric_limits<int>::max());
             std::vector<std::string> failedResubs;
@@ -1036,7 +1078,9 @@ void StreamingClientImpl::reconnect() {
                 bool isReconnected = false;
 
                 // reconn every info.resubscribeInterval ms
-                if (Util::getEpochTime() - p.second.first <= info.resubscribeInterval_) continue;
+                const long long nowMs = Util::getEpochTime();
+                if (nowMs - p.second.lastTime <= info.resubscribeInterval_) continue;
+                if (nowMs < p.second.publishNotBefore) continue;
                 if (info.resubscribeTimeout_ > 0 && (std::chrono::steady_clock::now() - info.subscribeTime_) > std::chrono::milliseconds(info.resubscribeTimeout_)) {
                     cerr << "[" << Timestamp(Util::getEpochTime()).getString() << "]" << ": resubscribe reached resubscribeTimeout" << std::endl;
                     failedResubs.push_back(p.first);
@@ -1050,12 +1094,18 @@ void StreamingClientImpl::reconnect() {
                         }
                         callback_(SubscribeState::Resubscribing, info.info_);
                         try {
+                            // keep the publish target consistent with the control connection:
+                            // after an HA failover retry host/port may point at another node
+                            info.info_.hostName = host;
+                            info.info_.port = port;
                             auto conn = createConnection(host, port, info.userName_, info.password_);
                             LockGuard<Mutex> lock(&readyMutex_);
-                            newTopic = subscribeInternal(conn, info);
+                            newTopic = subscribeInternal(conn, info, &p.second);
                             if (newTopic != topic) {
                                 delMeta(topic, false);
                                 insertMeta(info, newTopic);
+                            } else {
+                                refreshConnectionMeta(topic, info);
                             }
                             break;
                         } catch (std::exception &e) {
@@ -1066,7 +1116,7 @@ void StreamingClientImpl::reconnect() {
                                 info.info_.hostName = host;
                                 info.info_.port = port;
                             } else {
-                                DLogger::Info("#attempt=", p.second.second++, ", failed to resubscribe, exception:{", e.what(), "}");
+                                DLogger::Info("#attempt=", p.second.attempts++, ", failed to resubscribe, exception:{", e.what(), "}");
                                 if (!info.haSites_.empty()) {
                                     int k = distribution(engine) % info.haSites_.size();
                                     host = info.haSites_[k].first;
@@ -1075,6 +1125,8 @@ void StreamingClientImpl::reconnect() {
                                 } else {
                                     cerr << endl;
                                 }
+                                if (p.second.publishNotBefore > Util::getEpochTime())
+                                    break;  // stale-registration cleanup was just issued, wait for the next round
                             }
                         }
                     }
@@ -1095,7 +1147,11 @@ void StreamingClientImpl::reconnect() {
                         info.info_.port = info.availableSites_[info.currentSiteIndex_].second;
                         host = info.info_.hostName;
                         port = info.info_.port;
-                        topicSubInfos_.upsert(p.first, [&](SubscribeParam &_info) { _info = info; }, info);
+                        topicSubInfos_.op([&](unordered_map<string, SubscribeParam> &mp) {
+                            auto it = mp.find(p.first);
+                            if (it != mp.end())
+                                it->second = info;
+                        });
 
                         // currentSite will be reconnected twice
                         for (int j = 0; j < 2 && !isReconnected; ++ j) {
@@ -1105,7 +1161,7 @@ void StreamingClientImpl::reconnect() {
                             try {
                                 auto conn = createConnection(host, port, info.userName_, info.password_);
                                 LockGuard<Mutex> lock(&readyMutex_);
-                                newTopic = subscribeInternal(conn, info);
+                                newTopic = subscribeInternal(conn, info, &p.second);
                                 if (newTopic != topic) {
                                     delMeta(topic, false);
                                     insertMeta(info, newTopic);
@@ -1115,11 +1171,20 @@ void StreamingClientImpl::reconnect() {
                                 isReconnected = true;
                                 // update info data
                                 info.updateByReconnect(currentSiteIndex);
-                                topicSubInfos_.upsert(newTopic, [&](SubscribeParam &_info) { _info = info; }, info);
+                                bool metaUpdated = false;
+                                topicSubInfos_.op([&](unordered_map<string, SubscribeParam> &mp) {
+                                    auto it = mp.find(newTopic);
+                                    if (it != mp.end()) {
+                                        it->second = info;
+                                        metaUpdated = true;
+                                    }
+                                });
+                                if (!metaUpdated && !isListenMode() && !info.socket_.isNull())
+                                    info.socket_->close();  // unsubscribed while reconnecting
                                 break;
                             } catch (std::exception &e) {
                                 if(!info.availableSites_.empty()){
-                                    cerr << "#attempt=" << p.second.second++ << ", failed to resubscribe, exception:{" << e.what() << "}\n";
+                                    cerr << "#attempt=" << p.second.attempts++ << ", failed to resubscribe, exception:{" << e.what() << "}\n";
                                 }
                                 else if (getNewLeader(e.what(), host, port)) {
                                     cerr << "In reconnect: Got NotLeaderException, switch to leader node [" << host << ":" << port << "] for subscription"  << endl;
@@ -1128,7 +1193,7 @@ void StreamingClientImpl::reconnect() {
                                     info.info_.hostName = host;
                                     info.info_.port = port;
                                 } else {
-                                    cerr << "#attempt=" << p.second.second++ << ", failed to resubscribe, exception:{"
+                                    cerr << "#attempt=" << p.second.attempts++ << ", failed to resubscribe, exception:{"
                                         << e.what() << "}";
                                     if (!info.haSites_.empty()) {
                                         int k = distribution(engine) % info.haSites_.size();
@@ -1149,7 +1214,7 @@ void StreamingClientImpl::reconnect() {
                         info.currentSiteIndex_ = 0;
                     }
                 }
-                p.second.first = Util::getEpochTime();
+                p.second.lastTime = Util::getEpochTime();
             }
             for (auto &topic : failedResubs) {
                 mp.erase(topic);
@@ -1232,19 +1297,31 @@ void StreamingClientImpl::parseMessage(const DataInputStreamSP &in)
             in->getSocket().clear();
             if (topics.empty())
                 break;
-            auto site = getSite(topics[0]);
             set<string> ts;
-            if (liveSubsOnSite_.find(site, ts)) {
-                for (const auto &t : ts) {
-                    SubscribeParam info;
-                    if (topicSubInfos_.find(t, info)) {
-                        callback_(SubscribeState::Disconnected, info.info_);
-                    }
-                    topicSubInfos_.op([&t](unordered_map<string, SubscribeParam> &mp) {
-                        mp[t].subscribeTime_ = std::chrono::steady_clock::now();
-                    });
-                    topicReconn_.insert(t, {Util::getEpochTime(), 0});
-                }
+            if (isListenMode()) {
+                liveSubsOnSite_.find(getSite(topics[0]), ts);
+            } else {
+                ts.insert(topics.begin(), topics.end());
+            }
+            for (const auto &t : ts) {
+                SubscribeParam info;
+                if (!topicSubInfos_.find(t, info))
+                    continue;
+                DLogger::Info("Streaming connection of topic ", t, " is broken, will resubscribe.");
+                callback_(SubscribeState::Disconnected, info.info_);
+                topicSubInfos_.op([&t](unordered_map<string, SubscribeParam> &mp) {
+                    auto it = mp.find(t);
+                    if (it != mp.end())
+                        it->second.subscribeTime_ = std::chrono::steady_clock::now();
+                });
+                // Overwrite any unconfirmed entry of a previous generation: this disconnect
+                // starts a new cleanup budget and the dead endpoint snapshot must be the
+                // connection that just broke, not an older one.
+                ReconnectState reconnState(Util::getEpochTime(), 0);
+                reconnState.deadSubscriber = info.pubSubscriber_;
+                topicReconn_.op([&](unordered_map<string, ReconnectState> &mp) {
+                    mp[t] = reconnState;
+                });
             }
             break;
         }
@@ -1411,7 +1488,81 @@ void StreamingClientImpl::sendPublishRequest(DBConnection &conn, SubscribeParam 
 	}
 }
 
-std::string StreamingClientImpl::subscribeInternal(DBConnection &conn, SubscribeParam &info) {
+StreamingClientImpl::RegCheck StreamingClientImpl::checkPubRegistration(DBConnection &conn, const std::string &tableName,
+                                                                              const std::string &actionName, std::string &subscriber) {
+    try {
+        // The zero-argument form is accepted by both old (2.x) and current servers and
+        // returns a dictionary containing the pubTables stat.
+        ConstantSP stat = conn.run("getStreamingStat()");
+        if (stat.isNull() || !stat->isDictionary())
+            return RegCheck::Unknown;
+        ConstantSP pubTables = stat->getMember(ConstantSP(new String("pubTables")));
+        if (pubTables.isNull() || !pubTables->isTable())
+            return RegCheck::Unknown;
+        ConstantSP colTable = ((TableSP)pubTables)->getColumn("tableName");
+        ConstantSP colSubscriber = ((TableSP)pubTables)->getColumn("subscriber");
+        ConstantSP colAction = ((TableSP)pubTables)->getColumn("actions");
+        if (colTable.isNull() || colSubscriber.isNull() || colAction.isNull())
+            return RegCheck::Unknown;
+        for (int i = 0; i < pubTables->rows(); ++i) {
+            if (colTable->getString(i) == tableName && colAction->getString(i) == actionName) {
+                subscriber = colSubscriber->getString(i);
+                return RegCheck::Found;
+            }
+        }
+        return RegCheck::NotFound;
+    } catch (...) {
+        return RegCheck::Unknown;
+    }
+}
+
+void StreamingClientImpl::tryCloseStalePublication(DBConnection &conn, SubscribeParam &info, ReconnectState &state) {
+    const string site = info.info_.hostName + ":" + std::to_string(info.info_.port);
+    std::string subscriber;
+    switch (checkPubRegistration(conn, info.info_.tableName, info.info_.actionName, subscriber)) {
+    case RegCheck::NotFound:
+        // The registration is already gone; the next publishTable should succeed on its own.
+        DLogger::Info("Resubscribe of topic ", site, "/", info.info_.tableName, "/", info.info_.actionName,
+                      " hit a duplicate registration, but the registration is already gone, will retry directly.");
+        return;
+    case RegCheck::Found:
+        if (state.deadSubscriber.empty() || subscriber != state.deadSubscriber) {
+            // The registration does not belong to the connection whose breakage started this
+            // reconnect cycle: either we never captured its endpoint, another client has taken
+            // over the action, or it is the registration of our own newer, still healthy
+            // connection whose schema confirmation is still in flight. Closing it would kill
+            // a legitimate subscription, so keep the plain retry loop instead.
+            DLogger::Warn("Resubscribe of topic ", site, "/", info.info_.tableName, "/", info.info_.actionName,
+                          " hit a duplicate registration that cannot be verified as our own stale one",
+                          " (registered subscriber: ", subscriber, "), skip activeClosePublishConnection.");
+            return;
+        }
+        break;
+    case RegCheck::Unknown:
+        DLogger::Warn("Resubscribe of topic ", site, "/", info.info_.tableName, "/", info.info_.actionName,
+                      " hit a duplicate registration, but its ownership cannot be verified, skip activeClosePublishConnection.");
+        return;
+    }
+
+    state.cleanupDone = true;
+    try {
+        run(conn, "activeClosePublishConnection", info.info_.actionName, info.info_.tableName);
+        // The server closes the publish connection asynchronously; give it time before the
+        // next publishTable instead of sleeping in this worker.
+        state.publishNotBefore = Util::getEpochTime() + std::max<long long>(info.resubscribeInterval_, 1000);
+        DLogger::Info("Resubscribe of topic ", site, "/", info.info_.tableName, "/", info.info_.actionName,
+                      ": requested the server to close the stale publish connection of our dead connection (subscriber ",
+                      subscriber, "), will retry after ", state.publishNotBefore - Util::getEpochTime(), " ms.");
+    } catch (std::exception &closeEx) {
+        // The response may have been lost after the server already executed the close, so this
+        // disconnect does not get another close attempt. The original duplicate error continues
+        // to propagate and the regular retry loop carries on.
+        DLogger::Warn("activeClosePublishConnection for topic ", site, "/", info.info_.tableName, "/", info.info_.actionName,
+                      " failed: ", closeEx.what(), ". Will keep retrying publishTable without closing again.");
+    }
+}
+
+std::string StreamingClientImpl::subscribeInternal(DBConnection &conn, SubscribeParam &info, ReconnectState *reconnState) {
 	if (info.userName_.empty() == false)
 		conn.login(info.userName_, info.password_, HAS_OPENSSL);
 	ConstantSP result = run(conn, "getSubscriptionTopic", info.info_.tableName, info.info_.actionName);
@@ -1439,7 +1590,31 @@ std::string StreamingClientImpl::subscribeInternal(DBConnection &conn, Subscribe
 		if (!activeConn->connect(info.info_.hostName, info.info_.port, "", "", "", false, vector<string>(), keepAliveTime)) {
 			throw RuntimeException("Failed to connect to server: " + info.info_.hostName + " " + std::to_string(info.info_.port));
 		}
-		sendPublishRequest(*activeConn, info);
+		try {
+			sendPublishRequest(*activeConn, info);
+		} catch (std::exception &e) {
+			if (reconnState != nullptr && !reconnState->cleanupDone &&
+				isDuplicatePublishError(e.what(), info.info_.tableName)) {
+				// Use the control connection, never activeConn: after a successful publishTable
+				// the server pushes stream frames on activeConn, and any further RPC on it would
+				// race those frames and corrupt the byte stream.
+				tryCloseStalePublication(conn, info, *reconnState);
+			}
+			throw;
+		}
+		if (info.resub_) {
+			// Capture the server-observed endpoint of our own registration as the ownership
+			// evidence for stale-registration cleanup after a later half-open disconnect.
+			// Only needed when automatic resubscription is on, so the extra stat query is
+			// skipped otherwise.
+			std::string subscriber;
+			if (checkPubRegistration(conn, info.info_.tableName, info.info_.actionName, subscriber) == RegCheck::Found)
+				info.pubSubscriber_ = subscriber;
+			else
+				info.pubSubscriber_.clear();
+		} else {
+			info.pubSubscriber_.clear();
+		}
 		callback_(SubscribeState::Connected, info.info_);
 		ActivePublisherSP publisher = new ActivePublisher(activeConn);
 		info.socket_ = publisher->getDataInputStream()->getSocket();
@@ -1475,6 +1650,22 @@ bool StreamingClientImpl::delMeta(const string &topic, bool exitFlag) {
 	if(exitFlag)
 		oldinfo.exit();
 	return true;
+}
+
+void StreamingClientImpl::refreshConnectionMeta(const string &topic, const SubscribeParam &info) {
+    bool found = false;
+    topicSubInfos_.op([&](unordered_map<string, SubscribeParam> &mp) {
+        auto it = mp.find(topic);
+        if (it == mp.end())
+            return;
+        it->second.socket_ = info.socket_;
+        it->second.haSites_ = info.haSites_;
+        it->second.attributes_ = info.attributes_;
+        it->second.pubSubscriber_ = info.pubSubscriber_;
+        found = true;
+    });
+    if (!found && !isListenMode() && !info.socket_.isNull())
+        info.socket_->close();
 }
 
 SubscribeQueue StreamingClientImpl::subscribeInternal(const SubscribeInfo &subInfo, int64_t offset, bool resubscribe,
@@ -1590,7 +1781,7 @@ bool StreamingClientImpl::unsubscribeInternal(const SubscribeInfo &subInfo) {
         port_ = info.availableSites_[info.currentSiteIndex_].second;
     }
 	delMeta(topic, true);
-    topicReconn_.op([&topic](unordered_map<string, pair<long long, long long>> &mp) {
+    topicReconn_.op([&topic](unordered_map<string, ReconnectState> &mp) {
         mp.erase(topic);
     });
     {
@@ -1663,6 +1854,9 @@ ThreadSP ThreadedClient::subscribe(string host, int port, const MessageBatchHand
                                    bool allowExists, int batchSize, double throttle, bool msgAsTable,
 									const std::string & userName, const std::string & password,
 								   const StreamDeserializerSP &blobDeserializer, const std::vector<std::string>& backupSites, int resubscribeInterval, bool subOnce, int resubscribeTimeout) {
+    if (udpImpl_ != nullptr) {
+        throw IllegalArgumentException(DDB_FUNCNAME, "UDP transportation protocol does not support MessageBatchHandler.");
+    }
     SubscribeInfo info { std::move(host), port, std::move(tableName), std::move(actionName) };
     auto subscribeQueue = subscribeInternal(info, offset,
                               resub, filter, msgAsTable, allowExists, batchSize, userName, password, blobDeserializer,
@@ -2058,6 +2252,9 @@ MessageQueueSP PollingClient::subscribe(string host, int port, string tableName,
                                         bool resub, const VectorSP &filter, bool msgAsTable, bool allowExists,
 										const std::string & userName, const std::string & password,
 										const StreamDeserializerSP &blobDeserializer, const std::vector<std::string>& backupSites, int resubscribeInterval, bool subOnce, int resubscribeTimeout) {
+    if (udpImpl_ != nullptr) {
+        throw IllegalArgumentException(DDB_FUNCNAME, "UDP transportation protocol is only supported by ThreadedClient.");
+    }
     SubscribeInfo info { std::move(host), port, std::move(tableName), std::move(actionName) };
     return subscribeInternal(info, offset, resub, filter,
                              msgAsTable, allowExists,1, userName, password, blobDeserializer, backupSites, false, resubscribeInterval, subOnce, false, resubscribeTimeout).queue_;
@@ -2084,6 +2281,9 @@ vector<ThreadSP> ThreadPooledClient::subscribe(string host, int port, const Mess
                                                bool msgAsTable, bool allowExists,
 												const std::string & userName, const std::string & password,
 												const StreamDeserializerSP &blobDeserializer, const std::vector<std::string>& backupSites, int resubscribeInterval, bool subOnce, int resubscribeTimeout) {
+    if (udpImpl_ != nullptr) {
+        throw IllegalArgumentException(DDB_FUNCNAME, "UDP transportation protocol is only supported by ThreadedClient.");
+    }
     SubscribeInfo info { std::move(host), port, std::move(tableName), std::move(actionName) };
     auto queue = subscribeInternal(info, offset, resub,
                                    filter, msgAsTable, allowExists,1, userName,password, blobDeserializer, backupSites, false, resubscribeInterval, subOnce, true, resubscribeTimeout);

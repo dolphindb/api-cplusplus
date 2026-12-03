@@ -48,6 +48,7 @@ public:
     bool isConnected() { return isConnected_; }
     void getHostPort(std::string &host, int &port) { host = hostName_; port = port_; }
     void setClientId(const std::string& clientId){runClientId_ = clientId;}
+    void setEnableSCRAM(bool enableSCRAM) { enableSCRAM_ = enableSCRAM; }
     DataInputStreamSP getDataInputStream(){return inputStream_;}
     VersionT version()
     {

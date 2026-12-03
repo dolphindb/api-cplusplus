@@ -115,6 +115,64 @@ void HighAvailableTest::restartAllNodes(const std::string& host, const int& cont
     _conn.close();
 }
 
+TEST_F(HighAvailableTest, test_config_HA_without_balance_stays_on_entrypoint_should_serial) {
+    dolphindb::DBConnectionConfig config;
+    config.hostName = HOST_CLUSTER;
+    config.port = PORT_DNODE1;
+    config.userId = USER_CLUSTER;
+    config.password = PASSWD_CLUSTER;
+    config.highAvailability = true;
+    config.highAvailabilitySites = sites;
+    config.loadBalance = false;
+    config.tryReconnectNums = 3;
+    config.reconnectIntervalMs = 10;
+    dolphindb::DBConnection connection;
+    ASSERT_TRUE(connection.connect(config));
+    EXPECT_EQ(PORT_DNODE1, connection.run("getNodePort()")->getInt());
+}
+
+TEST_F(HighAvailableTest, test_config_HA_failover_on_initial_connect_should_serial) {
+    stopNode(HOST_CLUSTER, PORT_CONTROLLER, "dnode" + std::to_string(PORT_DNODE1));
+    dolphindb::DBConnectionConfig config;
+    config.hostName = HOST_CLUSTER;
+    config.port = PORT_DNODE1;
+    config.userId = USER_CLUSTER;
+    config.password = PASSWD_CLUSTER;
+    config.highAvailability = true;
+    config.highAvailabilitySites = sites;
+    config.loadBalance = false;
+    config.tryReconnectNums = 3;
+    config.reconnectIntervalMs = 10;
+    dolphindb::DBConnection connection;
+    ASSERT_TRUE(connection.connect(config));
+    EXPECT_NE(PORT_DNODE1, connection.run("getNodePort()")->getInt());
+}
+
+TEST_F(HighAvailableTest, test_pool_config_HA_balance_uses_live_nodes_should_serial) {
+    dolphindb::DBConnectionPoolConfig config;
+    config.hostName = HOST_CLUSTER;
+    config.port = PORT_DNODE1;
+    config.userId = USER_CLUSTER;
+    config.password = PASSWD_CLUSTER;
+    config.threadNum = 6;
+    config.highAvailability = true;
+    config.highAvailabilitySites = sites;
+    config.loadBalance = true;
+    config.tryReconnectNums = 3;
+    config.reconnectIntervalMs = 10;
+    dolphindb::DBConnectionPool pool(config);
+    std::vector<int> tasks;
+    for (int i = 0; i < 12; ++i)
+        tasks.push_back(pool.run("getNodePort()"));
+    for (int task : tasks) {
+        while (!pool.isFinished(task))
+            dolphindb::Util::sleep(10);
+        const int port = pool.getData(task)->getInt();
+        EXPECT_TRUE(port == PORT_DNODE1 || port == PORT_DNODE2 || port == PORT_DNODE3);
+    }
+    pool.shutDown();
+}
+
 TEST_F(HighAvailableTest, test_connHA_basic_should_serial){
     dolphindb::DBConnectionSP controller = new dolphindb::DBConnection(false, false);
     controller->connect(HOST_CLUSTER, PORT_CONTROLLER, USER_CLUSTER, PASSWD_CLUSTER);
